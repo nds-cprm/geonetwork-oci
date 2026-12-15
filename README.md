@@ -13,7 +13,7 @@ Publicadas em [`docker.io/ndscprm/geonetwork`](https://hub.docker.com/r/ndscprm/
 
 A tag sem data aponta sempre para o build mais recente. A tag com data é imutável: use-a em produção.
 
-As imagens são reconstruídas todo mês, para incorporar atualizações de segurança das imagens base.
+As imagens são reconstruídas todo mês. Cada build aplica todas as atualizações pendentes do Ubuntu 22.04 (canais `jammy-security` e `jammy-updates`), porque a imagem oficial do Tomcat 8.5 deixou de ser atualizada. O Tomcat (8.5.100), o Java (8u402) e o GeoNetwork não vêm de pacotes do Ubuntu e não mudam com o rebuild. O suporte padrão do Ubuntu 22.04 vai até abril de 2027.
 
 ## Início rápido
 

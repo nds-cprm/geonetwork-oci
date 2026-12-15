@@ -141,8 +141,13 @@ RUN f=./webapps/geonetwork/WEB-INF/config-security/config-security-mapping.xml &
     grep -n -m1 -E 'healthcheck|pattern="/\[a-zA-Z0-9_\\-\]\+"' "$f" | grep -q healthcheck && \
     [ "$(grep -c healthcheck "$f")" -eq 1 ]
 
+# Ubuntu updates: the tomcat:8.5 base image is no longer rebuilt (Tomcat 8.5 is EOL), so without
+# this the monthly rebuild would keep the OS packages of early 2024. All pending updates of jammy
+# are applied (-security and -updates); upgrade never installs or removes packages.
+# Tomcat, Java and GeoNetwork are not apt packages and are not changed
 # nss_wrapper: passwd/group entries for UIDs absent from /etc/passwd (OpenShift arbitrary UID)
 RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
     apt-get install -y --no-install-recommends libnss-wrapper && \
     rm -rf /var/lib/apt/lists/*
 
