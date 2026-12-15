@@ -27,6 +27,37 @@ if [[ -d ${GEONETWORK_DATA_DIR} ]]; then
     fi
 
     CATALINA_OPTS="${CATALINA_OPTS} -Dgeonetwork.dir=${GEONETWORK_DATA_DIR}"
+
+    # Schema plugins: GeoNetwork copies the webapp schema_plugins to the data dir only when
+    # config/schema_plugins does not exist there (first start). A data dir created by another
+    # image (base -> INDE) or by an older build would keep its schemas, so they are synced from
+    # the image on every start (40MB, well under a second). Schemas that exist only in the data
+    # dir (added through the admin console) and files generated at runtime (compiled schematron)
+    # are kept; files edited in the data dir that also exist in the image are overwritten.
+    # Without the directory, GeoNetwork does the first copy itself. Nothing to sync when the data
+    # dir is the webapp one (WEB-INF/data, the GeoNetwork default): -ef compares device and inode,
+    # so other spellings of the same path (//, trailing /, .., symlinks) are also caught.
+    # GEONETWORK_SYNC_SCHEMAS=false disables the sync
+    SCHEMA_SRC="${CATALINA_HOME}/webapps/geonetwork/WEB-INF/data/config/schema_plugins"
+    SCHEMA_DST="${GEONETWORK_DATA_DIR}/config/schema_plugins"
+
+    # Case-insensitive, like GEONETWORK_DB_TYPE: false, False and FALSE disable the sync
+    GEONETWORK_SYNC_SCHEMAS="${GEONETWORK_SYNC_SCHEMAS:-true}"
+
+    if [[ ${GEONETWORK_SYNC_SCHEMAS,,} != "false" && -d ${SCHEMA_DST} && ! ${SCHEMA_SRC} -ef ${SCHEMA_DST} ]]; then
+        # Same mask as the Tomcat process, so another UID in group 0 can overwrite them later
+        umask "${UMASK:-0007}"
+
+        if cp -R "${SCHEMA_SRC}/." "${SCHEMA_DST}/"; then
+            echo "Schema plugins synced from the image to ${SCHEMA_DST}"
+        else
+            echo "WARNING: schema plugins not fully synced to ${SCHEMA_DST}; GeoNetwork starts with the schemas already there"
+        fi
+
+        # Files overwritten keep their old mode: give group 0 the owner bits where possible
+        # (files of other UIDs are skipped)
+        chmod -R g=u "${SCHEMA_DST}" 2> /dev/null || true
+    fi
 fi
 
 if [[ -d ${GEONETWORK_LUCENE_DIR} ]]; then

@@ -35,6 +35,7 @@ Nesse modo, o GeoNetwork usa o banco H2 embutido, gravado em `h2/` dentro do dir
 | `UMASK` | `0007` | Máscara de permissão dos arquivos criados pelo Tomcat e pelo GeoNetwork. O padrão deixa os arquivos graváveis pelo grupo 0 (veja [Usuário de execução](#usuário-de-execução)) |
 | `GEONETWORK_DATA_DIR` | `/srv/geonetwork/data` | Diretório de dados do GeoNetwork |
 | `GEONETWORK_LUCENE_DIR` | — | Diretório do índice Lucene. Sem valor, o índice fica dentro do diretório de dados |
+| `GEONETWORK_SYNC_SCHEMAS` | `true` | Copia os perfis de metadados da imagem para o diretório de dados a cada início. `false` desliga a cópia (sem diferença entre maiúsculas e minúsculas; qualquer outro valor mantém a cópia ligada) (veja [Perfis de metadados no diretório de dados](#perfis-de-metadados-no-diretório-de-dados)) |
 | `GEONETWORK_DB_TYPE` | `h2` | Banco de dados: `h2`, `postgres` ou `postgis` (sem diferença entre maiúsculas e minúsculas) |
 | `GEONETWORK_DB_HOST` | `localhost` | Host do PostgreSQL |
 | `GEONETWORK_DB_PORT` | `5432` | Porta do PostgreSQL |
@@ -54,6 +55,21 @@ docker run -p 8080:8080 -v geonetwork-data:/srv/geonetwork/data ndscprm/geonetwo
 ```
 
 O volume precisa ser legível e gravável pelo usuário do container (veja [Usuário de execução](#usuário-de-execução)). Se não for, o container encerra ao iniciar com a mensagem `Data Directory not acessible by Geonetwork`. O mesmo vale para `GEONETWORK_LUCENE_DIR`.
+
+#### Perfis de metadados no diretório de dados
+
+O GeoNetwork lê os perfis de metadados (schemas) de `config/schema_plugins`, dentro do diretório de dados. Ele mesmo só copia os perfis da imagem para lá no primeiro início, quando essa pasta ainda não existe. Sem outra providência, um volume criado por uma imagem ficaria para sempre com os perfis daquela imagem: ao trocar a imagem base pela INDE, os perfis MGB não apareceriam, e correções de perfis em builds novos não chegariam ao volume.
+
+Por isso, a cada início, o entrypoint copia os perfis da imagem para o diretório de dados, se a pasta já existir. A cópia leva menos de um segundo e aparece no log como `Schema plugins synced from the image to ...`. Nessa cópia:
+- arquivos que existem na imagem são sobrescritos no volume;
+- perfis que só existem no volume (enviados pelo console de administração com nome próprio) e arquivos gerados pelo GeoNetwork (regras de schematron compiladas) são mantidos;
+- os arquivos ficam graváveis pelo grupo 0, como o resto do volume.
+
+Se algum arquivo não puder ser sobrescrito, o log mostra `WARNING: schema plugins not fully synced` e o GeoNetwork inicia com os perfis que já estavam no volume. A causa comum é um volume com arquivos de outro UID sem permissão de escrita para o grupo, criado por uma versão anterior da imagem ou por uma cópia manual. Corrija com um `chmod -R g=u` no volume, uma vez só.
+
+Não há cópia quando o diretório de dados é o da própria webapp (`/usr/local/tomcat/webapps/geonetwork/WEB-INF/data`).
+
+**Quando usar `GEONETWORK_SYNC_SCHEMAS=false`:** só para manter alterações feitas no volume em perfis que também existem na imagem, como um XSL ou uma tradução editados à mão, ou um perfil da imagem atualizado pelo console de administração. Com a cópia desligada, essas alterações são preservadas, mas as atualizações de perfis trazidas por imagens novas deixam de ser aplicadas, inclusive a troca da imagem base pela INDE. Prefira levar as customizações para a imagem, como a INDE faz com os perfis MGB, ou publicá-las como um perfil com nome próprio.
 
 ### Banco de dados
 
@@ -135,6 +151,8 @@ A imagem `-inde` aplica sobre a base as customizações fornecidas pelo IBGE par
 - **Correções:** traduções para português, migrações de banco e ajustes de configuração.
 
 As customizações foram feitas para o GeoNetwork **3.10.2** e só são publicadas para essa versão.
+
+Um diretório de dados criado pela imagem base pode ser reaproveitado pela INDE: no início, o entrypoint copia os perfis MGB para o volume (veja [Perfis de metadados no diretório de dados](#perfis-de-metadados-no-diretório-de-dados)). Builds da imagem anteriores a essa cópia não fazem isso, e o volume fica sem os perfis MGB.
 
 Depois do primeiro deploy, carregue os modelos dos perfis:
 1. Entre como administrador.
