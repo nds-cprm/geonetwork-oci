@@ -212,9 +212,13 @@ jobs:
           category: trivy-${{ env.NAME }}-${{ matrix.arch }}
 
       # full report (all severities, fixed or not)
+      # The digest of each architecture is an index (image + attestations): without the platform, Grype
+      # looks for the runner's one (linux/amd64) and fails on arm64
       - name: Analyze with Grype
         id: grype
         uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        env:
+          GRYPE_PLATFORM: linux/${{ matrix.arch }}
         with:
           image: ${{ steps.ref.outputs.ref }}
           fail-build: false
