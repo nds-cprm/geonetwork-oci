@@ -289,7 +289,12 @@ O cache do Maven funciona no Podman 4.0 ou superior e pode ser limpo com `podman
 
 O workflow [.github/workflows/docker-image.yml](.github/workflows/docker-image.yml) constrói as duas imagens em amd64 e arm64 a cada push em `main` e em pull requests que alteram os arquivos da imagem. Nesses casos, ele só verifica o build, sem publicar.
 
-A publicação no Docker Hub acontece todo mês ou num disparo manual. Junto com ela, o Docker Scout procura vulnerabilidades nas duas imagens e envia o resultado para a aba **Security** do GitHub.
+A publicação no Docker Hub acontece todo mês ou num disparo manual. Antes de criar as tags, o CI analisa as duas imagens, nas duas arquiteturas, com dois analisadores de vulnerabilidades, os mesmos das imagens `ndscprm/gdal`:
+
+* **Trivy:** pacotes do Ubuntu. Ignora os JARs, que exigiriam baixar a base Java dele (cerca de 1 GB) a cada execução.
+* **Grype:** a imagem inteira, inclusive os JARs do GeoNetwork e das bibliotecas dele.
+
+Os resultados vão para a aba **Security** do GitHub (categorias `trivy-<imagem>-<arch>` e `grype-<imagem>-<arch>`, com `<imagem>` `3.10.2` ou `3.10.2-inde`), em todas as severidades. Do Grype só sobe o que o Trivy não reportou (mesma vulnerabilidade no mesmo pacote), para o mesmo problema não aparecer duas vezes. As vulnerabilidades não bloqueiam a publicação, mas uma falha da análise bloqueia: nenhuma tag é criada.
 
 ## Limitações conhecidas
 

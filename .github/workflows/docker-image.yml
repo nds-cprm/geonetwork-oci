@@ -132,13 +132,139 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  publish:
-    needs: [prepare, build]
+  # Scans the image of each architecture by digest, before any tag exists (a failed scan stops the
+  # publication; vulnerabilities are only reported). Same scanners as the ndscprm/gdal images
+  # (nds-cprm/gdal-oci, reusable-publish-image.yml):
+  #   Trivy  Ubuntu packages of the image. JAR files are skipped: they make Trivy download its Java
+  #          database (about 1 GB) on each run, and Grype already matches them
+  #   Grype  the whole image, JAR files included (the GeoNetwork webapp and its libraries)
+  # Grype only uploads what Trivy did not report, so code scanning does not show the same vulnerability
+  # twice (it does not merge alerts of different tools)
+  scan:
+    needs: build
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      # upload of the SARIF reports to code scanning
       security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        version:
+          - 3.10.2
+        arch:
+          - amd64
+          - arm64
+        image:
+          - base
+          - inde
+    env:
+      VERSION: ${{ matrix.version }}
+      ARCH: ${{ matrix.arch }}
+      # tag suffix of the image, also used in the SARIF categories: 3.10.2 and 3.10.2-inde
+      NAME: ${{ matrix.version }}${{ matrix.image == 'inde' && '-inde' || '' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          name: digests-${{ matrix.version }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests
+
+      - name: Image reference
+        id: ref
+        working-directory: ${{ runner.temp }}/digests/${{ matrix.image }}
+        run: echo "ref=${DOCKER_IMAGE_NAME}@sha256:$(ls)" >> "$GITHUB_OUTPUT"
+
+      # The release binary, not aquasecurity/trivy-action or setup-trivy: their tags were rewritten with a
+      # credential stealer in March 2026 (GHSA-69fq-xp46-6x23). Same pinned version and SHA-256 as gdal-oci
+      - name: Install Trivy
+        env:
+          TRIVY_VERSION: 0.76.0
+          TRIVY_SHA256: e24b1c51293c1b15e4ba8d45bbc7891ba053f90278ec2698f3562c993e145fe7
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/${archive}"
+          echo "${TRIVY_SHA256}  ${archive}" | sha256sum -c
+          mkdir trivy-bin
+          tar -xzf "$archive" -C trivy-bin trivy
+          "${RUNNER_TEMP}/trivy-bin/trivy" --version
+
+      # full report (all severities, fixed or not); the vulnerability database comes from mirror.gcr.io
+      - name: Analyze with Trivy
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          "${RUNNER_TEMP}/trivy-bin/trivy" image --image-src remote --platform "linux/${ARCH}" \
+            --scanners vuln --skip-files "**/*.jar" --disable-telemetry --skip-version-check --no-progress \
+            --timeout 30m --format sarif --output trivy.sarif "$REF"
+
+      # one category per image and architecture, so an upload does not replace the others' results
+      - name: Upload Trivy SARIF result
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-${{ env.NAME }}-${{ matrix.arch }}
+
+      # full report (all severities, fixed or not)
+      - name: Analyze with Grype
+        id: grype
+        uses: anchore/scan-action@27805bf3b4e84b4a5c980df22ed233c00390a439 # v7.4.2
+        with:
+          image: ${{ steps.ref.outputs.ref }}
+          fail-build: false
+          output-format: sarif
+
+      # Same filter as gdal-oci (reusable-publish-image.yml): drops the Grype results whose vulnerability id
+      # and package Trivy reported; Grype's GHSA ids become CVEs through the advisory database
+      - name: Keep only the Grype results not reported by Trivy
+        env:
+          GRYPE_SARIF: ${{ steps.grype.outputs.sarif }}
+          # public advisory database, read-only
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          aliases='{}'
+          for ghsa in $(jq -r '.runs[].results[].ruleId' "$GRYPE_SARIF" | grep -oE '^GHSA(-[0-9a-z]{4}){3}' | sort -u); do
+            cve=$(gh api "advisories/${ghsa}" --jq '.cve_id // empty' 2> /dev/null) || cve=
+            if [ -n "$cve" ]; then
+              aliases=$(jq -c --arg g "$ghsa" --arg c "$cve" '.[$g] = $c' <<< "$aliases")
+            fi
+          done
+          jq --slurpfile trivy trivy.sarif --argjson alias "$aliases" '
+            def key($id; $pkg): ($id | ascii_upcase) + " " + ($pkg | ascii_downcase);
+            ([$trivy[0].runs[].results[]
+              | key(.ruleId; ((.message.text | capture("Package: (?<p>\\S+)").p) // ""))]
+             | map({key: ., value: true}) | from_entries) as $seen
+            | .runs |= map(.results |= map(
+                ((.message.text | capture("package: (?<p>[^,]+), version").p) // "") as $pkg
+                | (.ruleId | if $pkg != "" and endswith("-" + $pkg) then .[0:(length - ($pkg | length) - 1)] else . end) as $id
+                | (($alias[$id]) // "") as $cve
+                | select($pkg == ""
+                    or ((($seen[key($id; $pkg)] // false) or ($cve != "" and ($seen[key($cve; $pkg)] // false))) | not))))
+          ' "$GRYPE_SARIF" > grype-unique.sarif
+          total=$(jq '[.runs[].results[]] | length' "$GRYPE_SARIF")
+          kept=$(jq '[.runs[].results[]] | length' grype-unique.sarif)
+          echo "Grype: ${total} results, ${kept} not reported by Trivy (uploaded)"
+          echo "Grype (${NAME}, ${ARCH}): ${total} results, ${kept} not reported by Trivy (uploaded to code scanning)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Grype SARIF result
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        with:
+          sarif_file: grype-unique.sarif
+          category: grype-${{ env.NAME }}-${{ matrix.arch }}
+
+  # Tags only after the build and the scan of every image succeeded
+  publish:
+    needs: [prepare, build, scan]
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     strategy:
       matrix:
         version:
@@ -179,43 +305,3 @@ jobs:
         run: |
           docker buildx imagetools inspect "$DOCKER_IMAGE_NAME:$VERSION"
           docker buildx imagetools inspect "$DOCKER_IMAGE_NAME:$VERSION-inde"
-
-      - name: Analyze base image for CVEs
-        uses: docker/scout-action@v1
-        with:
-          command: cves
-          image: ${{ env.DOCKER_IMAGE_NAME }}:${{ matrix.version }}
-          sarif-file: sarif-base.json
-          only-severities: critical,high
-          summary: true
-
-      # The INDE image is the one usually deployed; it adds a recompiled jar on top of the base
-      - name: Analyze INDE image for CVEs
-        uses: docker/scout-action@v1
-        with:
-          command: cves
-          image: ${{ env.DOCKER_IMAGE_NAME }}:${{ matrix.version }}-inde
-          sarif-file: sarif-inde.json
-          only-severities: critical,high
-          summary: true
-
-      # Scout may emit regions with line/column 0, which GitHub rejects (must be >= 1)
-      - name: Normalize SARIF regions
-        run: |
-          for f in sarif-base.json sarif-inde.json; do
-            jq 'walk(if type == "object" and has("startLine") then with_entries(if (.key | IN("startLine","startColumn","endLine","endColumn")) and (.value | type == "number") and .value < 1 then .value = 1 else . end) else . end)' "$f" > "$f.tmp"
-            mv "$f.tmp" "$f"
-          done
-
-      # A distinct category per image keeps both results in code scanning
-      - name: Upload base SARIF result
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: sarif-base.json
-          category: scout-${{ matrix.version }}
-
-      - name: Upload INDE SARIF result
-        uses: github/codeql-action/upload-sarif@v4
-        with:
-          sarif_file: sarif-inde.json
-          category: scout-${{ matrix.version }}-inde
