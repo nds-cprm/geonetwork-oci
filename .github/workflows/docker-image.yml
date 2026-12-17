@@ -225,7 +225,8 @@ jobs:
           output-format: sarif
 
       # Same filter as gdal-oci (reusable-publish-image.yml): drops the Grype results whose vulnerability id
-      # and package Trivy reported; Grype's GHSA ids become CVEs through the advisory database
+      # and package Trivy reported; Grype's GHSA ids become CVEs through the advisory database. Also drops
+      # the Grype fingerprints (see below)
       - name: Keep only the Grype results not reported by Trivy
         env:
           GRYPE_SARIF: ${{ steps.grype.outputs.sarif }}
@@ -249,7 +250,11 @@ jobs:
                 | (.ruleId | if $pkg != "" and endswith("-" + $pkg) then .[0:(length - ($pkg | length) - 1)] else . end) as $id
                 | (($alias[$id]) // "") as $cve
                 | select($pkg == ""
-                    or ((($seen[key($id; $pkg)] // false) or ($cve != "" and ($seen[key($cve; $pkg)] // false))) | not))))
+                    or ((($seen[key($id; $pkg)] // false) or ($cve != "" and ($seen[key($cve; $pkg)] // false))) | not))
+                # Grype fingerprints differ between amd64 and arm64 for the same package, so the same
+                # vulnerability became one alert per architecture; without them, code scanning matches
+                # alerts by rule and location, as it does for Trivy (which writes none)
+                | del(.partialFingerprints)))
           ' "$GRYPE_SARIF" > grype-unique.sarif
           total=$(jq '[.runs[].results[]] | length' "$GRYPE_SARIF")
           kept=$(jq '[.runs[].results[]] | length' grype-unique.sarif)
